@@ -1,0 +1,32 @@
+#!/bin/bash
+# Crontab configuration for FloodCare application
+# Install with: crontab /var/www/html/deployment/cron/crontab.txt
+
+# Set shell and path
+SHELL=/bin/bash
+PATH=/usr/local/sbin:/usr/local/bin:/sbin:/bin:/usr/sbin:/usr/bin
+
+# Mail configuration (optional)
+MAILTO=""
+
+# Environment variables (load from config)
+MYSQL_HOST=127.0.0.1
+MYSQL_PORT=3306
+MYSQL_DATABASE=yii_app
+MYSQL_USERNAME=yii_user
+# Note: Set MYSQL_PASSWORD, AZURE_STORAGE_ACCOUNT, AZURE_STORAGE_KEY in /etc/environment
+
+# Run cache cleanup every hour
+0 * * * * cd /var/www/html/app && php protected/yiic cache clear >> /var/log/cron/floodcare-cache-clear.log 2>&1
+
+# Run daily database backup at 3 AM
+0 3 * * * /var/www/html/deployment/scripts/backup-database.sh >> /var/log/cron/backup.log 2>&1
+
+# Run cleanup script daily at 4 AM
+0 4 * * * /var/www/html/deployment/scripts/cleanup.sh >> /var/log/cron/cleanup.log 2>&1
+
+# Health check ping every 5 minutes
+*/5 * * * * curl -s http://localhost/api/health > /dev/null 2>&1
+
+# Clean up old runtime files weekly (Sunday at 3 AM)
+0 3 * * 0 find /var/www/html/app/protected/runtime/logs -name "*.log" -mtime +30 -delete >> /var/log/cron/log-cleanup.log 2>&1

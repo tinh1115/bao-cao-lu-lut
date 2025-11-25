@@ -1,0 +1,49 @@
+# Yii application runtime files
+app/protected/runtime/*
+!app/protected/runtime/.gitkeep
+app/assets/*
+!app/assets/.gitkeep
+
+# Framework files (if using composer, uncomment)
+# framework/
+
+# Environment files
+.env
+.env.local
+
+# IDE files
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+.DS_Store
+
+# Logs
+*.log
+logs/
+
+# Temporary files
+tmp/
+temp/
+
+# Backup files
+*.bak
+*.backup
+*.tar.gz
+backups/
+
+# OS files
+Thumbs.db
+.DS_Store
+
+# Composer
+vendor/
+composer.lock
+
+# Node modules (if using)
+node_modules/
+
+# Build artifacts
+dist/
+build/

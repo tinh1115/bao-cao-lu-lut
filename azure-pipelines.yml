@@ -1,0 +1,161 @@
+trigger:
+  branches:
+    include:
+      - main
+      - develop
+  paths:
+    exclude:
+      - README.md
+      - docs/*
+
+pool:
+  vmImage: 'ubuntu-22.04'
+
+variables:
+  PHP_VERSION: '8.2'
+  APP_PATH: '/var/www/html'
+  AZURE_VM_RESOURCE_GROUP: 'yii-app-rg'
+  AZURE_VM_NAME: 'yii-app-vm'
+
+stages:
+  - stage: Build
+    displayName: 'Build Application'
+    jobs:
+      - job: BuildJob
+        displayName: 'Build and Test'
+        steps:
+          - script: |
+              sudo apt-get update
+              sudo apt-get install -y software-properties-common
+              sudo add-apt-repository ppa:ondrej/php -y
+              sudo apt-get update
+              sudo apt-get install -y php8.2 php8.2-cli php8.2-fpm php8.2-redis php8.2-mysql php8.2-mbstring php8.2-curl php8.2-xml php8.2-zip php8.2-gd
+            displayName: 'Install PHP $(PHP_VERSION) and Extensions'
+
+          - script: |
+              php -v
+              php -m
+            displayName: 'Display PHP Info'
+
+          - script: |
+              cd app
+              php protected/yiic.php --version || echo "Yii framework ready"
+            displayName: 'Verify Yii Installation'
+
+          - task: ArchiveFiles@2
+            inputs:
+              rootFolderOrFile: '$(Build.SourcesDirectory)'
+              includeRootFolder: false
+              archiveType: 'tar'
+              archiveFile: '$(Build.ArtifactStagingDirectory)/app-$(Build.BuildId).tar.gz'
+              replaceExistingArchive: true
+            displayName: 'Create Application Archive'
+
+          - task: PublishBuildArtifacts@1
+            inputs:
+              PathtoPublish: '$(Build.ArtifactStagingDirectory)'
+              ArtifactName: 'app-package'
+              publishLocation: 'Container'
+            displayName: 'Publish Artifacts'
+
+  - stage: Deploy
+    displayName: 'Deploy to Azure VM'
+    dependsOn: Build
+    condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'))
+    jobs:
+      - deployment: DeployJob
+        displayName: 'Deploy Application'
+        environment: 'production'
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - task: DownloadBuildArtifacts@1
+                  inputs:
+                    buildType: 'current'
+                    downloadType: 'single'
+                    artifactName: 'app-package'
+                    downloadPath: '$(System.ArtifactsDirectory)'
+                  displayName: 'Download Artifacts'
+
+                - task: AzureCLI@2
+                  inputs:
+                    azureSubscription: 'Azure-Service-Connection'
+                    scriptType: 'bash'
+                    scriptLocation: 'inlineScript'
+                    inlineScript: |
+                      # Copy deployment package to VM
+                      az vm run-command invoke \
+                        --resource-group $(AZURE_VM_RESOURCE_GROUP) \
+                        --name $(AZURE_VM_NAME) \
+                        --command-id RunShellScript \
+                        --scripts "mkdir -p /tmp/deployment"
+                      
+                      # Upload the archive using SCP (requires SSH configured)
+                      VM_IP=$(az vm show -d -g $(AZURE_VM_RESOURCE_GROUP) -n $(AZURE_VM_NAME) --query publicIps -o tsv)
+                      scp -o StrictHostKeyChecking=no $(System.ArtifactsDirectory)/app-package/app-$(Build.BuildId).tar.gz azureuser@$VM_IP:/tmp/deployment/
+                  displayName: 'Upload Package to VM'
+
+                - task: AzureCLI@2
+                  inputs:
+                    azureSubscription: 'Azure-Service-Connection'
+                    scriptType: 'bash'
+                    scriptLocation: 'inlineScript'
+                    inlineScript: |
+                      # Execute deployment script on VM
+                      az vm run-command invoke \
+                        --resource-group $(AZURE_VM_RESOURCE_GROUP) \
+                        --name $(AZURE_VM_NAME) \
+                        --command-id RunShellScript \
+                        --scripts @$(System.DefaultWorkingDirectory)/deployment/scripts/deploy.sh \
+                        --parameters BUILD_ID=$(Build.BuildId)
+                  displayName: 'Execute Deployment on VM'
+
+                - task: AzureCLI@2
+                  inputs:
+                    azureSubscription: 'Azure-Service-Connection'
+                    scriptType: 'bash'
+                    scriptLocation: 'inlineScript'
+                    inlineScript: |
+                      # Set environment variables on VM
+                      VM_IP=$(az vm show -d -g $(AZURE_VM_RESOURCE_GROUP) -n $(AZURE_VM_NAME) --query publicIps -o tsv)
+                      
+                      # Variables should be stored in Azure DevOps Library
+                      echo "Setting environment variables..."
+                      
+                      ssh -o StrictHostKeyChecking=no azureuser@$VM_IP << 'EOF'
+                        echo "export MYSQL_HOST=$(MYSQL_HOST)" | sudo tee -a /etc/environment
+                        echo "export MYSQL_DATABASE=$(MYSQL_DATABASE)" | sudo tee -a /etc/environment
+                        echo "export MYSQL_USER=$(MYSQL_USER)" | sudo tee -a /etc/environment
+                        echo "export MYSQL_PASSWORD=$(MYSQL_PASSWORD)" | sudo tee -a /etc/environment
+                        echo "export REDIS_HOST=$(REDIS_HOST)" | sudo tee -a /etc/environment
+                        echo "export REDIS_PORT=$(REDIS_PORT)" | sudo tee -a /etc/environment
+                        echo "export REDIS_KEY=$(REDIS_KEY)" | sudo tee -a /etc/environment
+                        echo "export AZURE_STORAGE_ACCOUNT=$(AZURE_STORAGE_ACCOUNT)" | sudo tee -a /etc/environment
+                        echo "export AZURE_STORAGE_KEY=$(AZURE_STORAGE_KEY)" | sudo tee -a /etc/environment
+                        echo "export AZURE_STORAGE_CONTAINER=$(AZURE_STORAGE_CONTAINER)" | sudo tee -a /etc/environment
+                      EOF
+                  displayName: 'Configure Environment Variables'
+
+                - task: AzureCLI@2
+                  inputs:
+                    azureSubscription: 'Azure-Service-Connection'
+                    scriptType: 'bash'
+                    scriptLocation: 'inlineScript'
+                    inlineScript: |
+                      # Health check
+                      VM_IP=$(az vm show -d -g $(AZURE_VM_RESOURCE_GROUP) -n $(AZURE_VM_NAME) --query publicIps -o tsv)
+                      
+                      echo "Waiting for application to start..."
+                      sleep 30
+                      
+                      # Check if application is responding
+                      HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" http://$VM_IP/)
+                      
+                      if [ $HTTP_CODE -eq 200 ]; then
+                        echo "Deployment successful! Application is responding."
+                      else
+                        echo "Warning: Application returned HTTP $HTTP_CODE"
+                        exit 1
+                      fi
+                  displayName: 'Health Check'
